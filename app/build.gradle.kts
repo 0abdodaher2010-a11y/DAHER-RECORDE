@@ -1,6 +1,6 @@
 plugins {
-    id("com.android.application") version "8.7.3"
-    id("org.jetbrains.kotlin.android") version "2.0.21"
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
 }
 
 android {
@@ -9,9 +9,47 @@ android {
 
     defaultConfig {
         applicationId = "com.daher.recorder"
-        minSdk = 26
+        minSdk = 21
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 4
+        versionName = "1.3"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
     }
 }
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
+}
+
+// An APK without MainActivity still builds, installs, and then crashes on launch.
+// This happened when the source file did not end in ".kt", so fail the build instead.
+val checkSources by tasks.registering {
+    val sources = layout.projectDirectory.dir("src/main/java").asFile
+    doLast {
+        check(sources.resolve("com/daher/recorder/MainActivity.kt").isFile) {
+            "MainActivity.kt is missing from its package folder"
+        }
+        val bad = sources.walkTopDown().filter { it.isFile && it.extension !in setOf("kt", "java") }.toList()
+        check(bad.isEmpty()) { "Files the compiler would silently ignore: $bad" }
+    }
+}
+tasks.named("preBuild") { dependsOn(checkSources) }

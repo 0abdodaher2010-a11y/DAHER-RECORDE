@@ -37,6 +37,8 @@ class ScreenRecordService : Service() {
     private var overlay: OverlayControls? = null
     private var audioMode = AudioMode.NONE
     private var countdown = 0
+    private var canSaveReplay = false
+    private var lastReplayNs = 0L
 
     /** Used only on [worker]. */
     private var recorder: ScreenRecorder? = null
@@ -59,6 +61,7 @@ class ScreenRecordService : Service() {
         when (intent?.action) {
             ACTION_START -> if (RecorderState.phase == Phase.IDLE) begin(intent)
             ACTION_PAUSE_RESUME -> pauseOrResume()
+            ACTION_SAVE_REPLAY -> saveReplay()
             ACTION_STOP -> stopRecording(null)
         }
         if (RecorderState.phase == Phase.IDLE) stopSelf()
@@ -89,7 +92,7 @@ class ScreenRecordService : Service() {
             return
         }
         if (settings.floatingControls && OverlayControls.allowed(this)) {
-            overlay = OverlayControls(this, ::pauseOrResume) { stopRecording(null) }.also { it.show() }
+            overlay = OverlayControls(this, ::pauseOrResume, { stopRecording(null) }, ::saveReplay).also { it.show() }
         }
         // Time to switch to the game, so that the first frames and the orientation are the game's.
         countdown = COUNTDOWN_SECONDS
@@ -158,10 +161,12 @@ class ScreenRecordService : Service() {
             }
             recorder = session
             try {
-                session.start(settings, mode)
+                session.start(mode)
                 main.post {
                     if (RecorderState.phase != Phase.STARTING) return@post
                     if (!session.audioWorks) toast(R.string.audio_failed)
+                    canSaveReplay = session.canSaveReplay
+                    overlay?.setReplayAvailable(canSaveReplay)
                     changePhase(Phase.RECORDING)
                     main.post(tick)
                 }
@@ -195,6 +200,34 @@ class ScreenRecordService : Service() {
         }
     }
 
+    private fun saveReplay() {
+        val pressedNs = System.nanoTime() // First of all, so that nothing after the press gets into the clip.
+        val phase = RecorderState.phase
+        if (!canSaveReplay || (phase != Phase.RECORDING && phase != Phase.PAUSED)) return
+        if (pressedNs - lastReplayNs < DOUBLE_TAP_NS) return
+        lastReplayNs = pressedNs
+        overlay?.showReplayState(texts.getString(R.string.replay_saving), final = false)
+        control { session -> session.saveReplay(pressedNs) { result -> main.post { onReplaySaved(result) } } }
+    }
+
+    private fun onReplaySaved(result: ReplayResult) {
+        val time = durationText(result.durationMs)
+        val message = when (result.status) {
+            ReplayResult.Status.SAVED ->
+                if (result.complete) {
+                    texts.getString(R.string.replay_saved)
+                } else {
+                    texts.getString(R.string.replay_saved_shorter, time)
+                }
+            ReplayResult.Status.NOTHING_YET -> texts.getString(R.string.replay_nothing)
+            ReplayResult.Status.NO_SPACE -> texts.getString(R.string.error_storage)
+            ReplayResult.Status.FAILED -> texts.getString(R.string.replay_failed)
+        }
+        val saved = result.status == ReplayResult.Status.SAVED
+        overlay?.showReplayState(if (saved) "✓ $time" else "✕", final = true)
+        toast(message)
+    }
+
     /** Saves what was recorded. [problem] is the message to show if this was not the user's choice. */
     private fun stopRecording(problem: Int?) {
         if (RecorderState.phase == Phase.IDLE || RecorderState.phase == Phase.SAVING) return
@@ -206,19 +239,35 @@ class ScreenRecordService : Service() {
             val result = save()
             main.post {
                 if (problem != null) toast(problem)
-                if (result != null && result.files > 0) {
-                    toast(if (result.inAppFolder) R.string.saved_app_folder else R.string.saved)
-                }
+                val duration = RecorderState.elapsedText
                 finish()
+                if (result == null) return@post
+                if (result.inAppFolder && result.files.isNotEmpty()) toast(R.string.saved_app_folder)
+                if (result.slowedTo != null) toast(texts.getString(R.string.slowed_down, result.slowedTo))
+                if (result.files.isNotEmpty()) askAboutRecording(duration)
             }
         }
+    }
+
+    private fun askAboutRecording(duration: String) {
+        // The open app asks by itself.
+        if (MainActivity.visible) return
+        if (OverlayControls.allowed(this) && DecisionPrompt.show(this, duration)) return
+        val builder = notificationBuilder()
+            .setContentTitle(texts.getString(R.string.finished_title, duration))
+            .setContentText(texts.getString(R.string.finished_question))
+            .setAutoCancel(true)
+        notifications().notify(FINISHED_ID, builder.build())
     }
 
     private fun save(): ScreenRecorder.Result? {
         val session = recorder ?: return null
         recorder = null
         return try {
-            session.stop()
+            session.stop().also {
+                // Kept until the user decides, even if the app is closed right now.
+                if (it.files.isNotEmpty()) settings.undecided += it.files
+            }
         } catch (e: RuntimeException) {
             Log.e(TAG, "Saving failed", e)
             null
@@ -265,22 +314,25 @@ class ScreenRecordService : Service() {
         overlay?.update(RecorderState.elapsedText, phase == Phase.PAUSED, controlsEnabled = true)
     }
 
-    private fun notification(): Notification {
-        val phase = RecorderState.phase
-        @Suppress("DEPRECATION")
+    @Suppress("DEPRECATION")
+    private fun notificationBuilder(): Notification.Builder {
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL)
         } else {
             Notification.Builder(this)
         }
-        builder.setSmallIcon(R.drawable.ic_record)
+        return builder.setSmallIcon(R.drawable.ic_record).setContentIntent(
+            PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), pendingFlags())
+        )
+    }
+
+    private fun notification(): Notification {
+        val phase = RecorderState.phase
+        val builder = notificationBuilder()
             .setContentTitle(texts.getString(R.string.app_name))
             .setContentText(statusText(texts))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(
-                PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), pendingFlags())
-            )
         if (phase == Phase.RECORDING) {
             builder.setContentText(texts.getString(R.string.state_recording, ""))
                 .setUsesChronometer(true)
@@ -296,6 +348,9 @@ class ScreenRecordService : Service() {
                 )
             )
             builder.addAction(action(ACTION_STOP, R.drawable.ic_stop, R.string.stop_short))
+            if (canSaveReplay) {
+                builder.addAction(action(ACTION_SAVE_REPLAY, R.drawable.ic_replay, R.string.save_replay))
+            }
         }
         // Android 12+ may otherwise wait 10 seconds before it shows the controls.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -316,17 +371,22 @@ class ScreenRecordService : Service() {
 
     private fun notifications() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-    private fun toast(text: Int) = Toast.makeText(this, texts.getString(text), Toast.LENGTH_LONG).show()
+    private fun toast(text: Int) = toast(texts.getString(text))
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 
     companion object {
         private const val TAG = "ScreenRecordService"
         private const val CHANNEL = "recording"
         private const val NOTIFICATION_ID = 1
+        private const val FINISHED_ID = 2
         private const val COUNTDOWN_SECONDS = 3
+        private const val DOUBLE_TAP_NS = 1_000_000_000L
         private const val MIN_FREE_BYTES = 100_000_000L
         private const val EXTRA_DATA = "data"
         private const val ACTION_START = "com.daher.recorder.START"
         const val ACTION_PAUSE_RESUME = "com.daher.recorder.PAUSE_RESUME"
+        const val ACTION_SAVE_REPLAY = "com.daher.recorder.SAVE_REPLAY"
         const val ACTION_STOP = "com.daher.recorder.STOP"
 
         fun command(context: Context, action: String): Intent =

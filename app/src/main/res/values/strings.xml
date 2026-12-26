@@ -69,4 +69,26 @@
     <string name="change_failed">The video could not be changed</string>
     <string name="share_failed">This video cannot be shared</string>
     <string name="play_failed">This video cannot be played</string>
+    <string name="save_replay" translatable="false">SAVE LAST 90 SECONDS</string>
+    <string name="replay_saving">SAVING…</string>
+    <string name="replay_saved">The last 90 seconds were saved in My videos</string>
+    <string name="replay_saved_shorter">The recording is still shorter than 90 seconds. Saved what there is: %1$s</string>
+    <string name="replay_nothing">There is nothing to save yet. Try again in a moment.</string>
+    <string name="replay_failed">The last seconds could not be saved. The recording continues.</string>
+    <string name="finished_title">Recording finished • %1$s</string>
+    <string name="finished_app_title">Recording finished</string>
+    <string name="finished_question">Do you want to keep the full recording? Clips of the last 90 seconds stay in My videos either way.</string>
+    <string name="keep_full">Keep</string>
+    <string name="delete_full">Delete</string>
+    <string name="tap_again">Tap again to delete</string>
+    <string name="delete_full_warning">The full recording will be deleted from the phone and cannot be restored.</string>
+    <string name="slowed_down">This phone could not keep up, so the recording continued at a steady %1$d FPS. The next one will adapt by itself.</string>
+    <string name="device_title">Recommended for your phone</string>
+    <string name="device_note">%1$s phone • %2$s Hz screen</string>
+    <string name="device_actual">Your choice records %1$s • %2$s FPS • %3$s Mbps</string>
+    <string name="tier_low">Basic</string>
+    <string name="tier_medium">Mid-range</string>
+    <string name="tier_high">Powerful</string>
+    <string name="use_recommended">Use recommended settings</string>
+    <string name="light_mode">Light mode for weak phones</string>
 </resources>

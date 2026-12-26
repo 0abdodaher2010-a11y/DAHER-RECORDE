@@ -6,6 +6,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -40,6 +41,8 @@ class AudioPipeline private constructor(
     private val micChunk = ShortArray(FRAMES)
     private val gameChunk = ShortArray(FRAMES * 2)
     private var gameFilled = 0
+    private var framesRead = 0L
+    private val timestamp by lazy(LazyThreadSafetyMode.NONE) { AudioTimestamp() }
     private var gameStalled = false
 
     fun start(sink: MuxerSink, onError: (Exception) -> Unit) {
@@ -57,23 +60,43 @@ class AudioPipeline private constructor(
     }
 
     private fun run(sink: MuxerSink) {
-        val chunkUs = FRAMES * 1_000_000L / SAMPLE_RATE
-        var nextUs = 0L
+        val clock = AudioClock(CHUNK_US)
+        val silence = ShortArray(FRAMES * 2)
         while (running) {
             if (!readChunk()) {
                 Log.w(TAG, "Audio source stopped, continuing without it")
                 break
             }
-            val nowUs = System.nanoTime() / 1000 - chunkUs
-            // Count samples for smooth timing, but follow the clock again after a real gap.
-            if (nextUs == 0L || nowUs - nextUs > 300_000) nextUs = nowUs
-            encode(mixed, nextUs, sink)
-            nextUs += chunkUs
+            val correction = clock.correction(captureTimeUs())
+            if (correction < 0) continue
+            repeat((correction / CHUNK_US).toInt()) {
+                encode(silence, clock.timeUs, sink)
+                clock.advance()
+            }
+            encode(mixed, clock.timeUs, sink)
+            clock.advance()
         }
-        finishEncoding(nextUs, sink)
+        finishEncoding(maxOf(0, clock.timeUs), sink)
+    }
+
+    /** When the piece just read was heard. The hardware knows it exactly on Android 7 and newer. */
+    private fun captureTimeUs(): Long {
+        val nowUs = System.nanoTime() / 1000
+        val startFrame = framesRead - FRAMES
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val source = mic ?: game!!
+            val result = source.getTimestamp(timestamp, AudioTimestamp.TIMEBASE_MONOTONIC)
+            if (result == AudioRecord.SUCCESS && timestamp.framePosition > 0) {
+                val time = timestamp.nanoTime / 1000 +
+                    (startFrame - timestamp.framePosition) * 1_000_000L / SAMPLE_RATE
+                if (nowUs - time in 0..1_000_000L) return time
+            }
+        }
+        return nowUs - CHUNK_US
     }
 
     private fun readChunk(): Boolean {
+        framesRead += FRAMES
         if (mic == null) return readFully(game!!, mixed)
         if (!readFully(mic, micChunk)) return false
         if (game != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && readGame(game)) {
@@ -185,8 +208,10 @@ class AudioPipeline private constructor(
 
     companion object {
         private const val TAG = "AudioPipeline"
+        const val BIT_RATE = 160_000
         private const val SAMPLE_RATE = 44_100
         private const val FRAMES = 1024
+        private const val CHUNK_US = FRAMES * 1_000_000L / SAMPLE_RATE
 
         /** Returns null if none of the requested sources can be used. */
         fun open(mode: AudioMode, projection: MediaProjection): AudioPipeline? {
@@ -203,7 +228,7 @@ class AudioPipeline private constructor(
                 format.setInteger(
                     MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC
                 )
-                format.setInteger(MediaFormat.KEY_BIT_RATE, 160_000)
+                format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE)
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, FRAMES * 4)
                 codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)

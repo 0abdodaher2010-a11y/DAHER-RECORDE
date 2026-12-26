@@ -66,10 +66,14 @@ fun Context.text(value: String, size: Float, color: Int) = TextView(this).apply 
     textAlignment = View.TEXT_ALIGNMENT_VIEW_START
 }
 
-fun Context.card(fill: Int = Palette.CARD, border: Int = Palette.CARD_BORDER) = LinearLayout(this).apply {
+fun Context.card(fill: Int = Palette.CARD, border: Int = Palette.CARD_BORDER) =
+    LinearLayout(this).apply { asCard(fill, border) }
+
+fun LinearLayout.asCard(fill: Int = Palette.CARD, border: Int = Palette.CARD_BORDER) {
     orientation = LinearLayout.VERTICAL
-    background = rounded(fill, border, 18f)
-    setPadding(dp(18f), dp(18f), dp(18f), dp(18f))
+    background = context.rounded(fill, border, 18f)
+    val space = context.dp(18f)
+    setPadding(space, space, space, space)
 }
 
 /** A rounded button. Its colors fade when it is selected. */
@@ -122,21 +126,26 @@ class Tile(context: Context, label: String) : TextView(context) {
 }
 
 /** A titled card with a two-column grid of tiles, one of which is selected. */
-fun <T> Context.optionCard(
-    title: String, values: List<T>, selected: T, name: (T) -> String, onSelected: (T) -> Unit
-): LinearLayout {
-    val card = card()
-    card.addView(text(title, 16.5f, Palette.TITLE), titleParams())
-    val tiles = values.map { Tile(this, name(it)) }
-    tiles.forEachIndexed { index, tile ->
-        tile.isSelected = values[index] == selected
-        tile.setOnClickListener {
-            tiles.forEach { other -> other.isSelected = other === tile }
-            onSelected(values[index])
+class OptionCard<T>(
+    context: Context, title: String, private val values: List<T>, selected: T, name: (T) -> String,
+    onSelected: (T) -> Unit
+) : LinearLayout(context) {
+    private val tiles = values.map { Tile(context, name(it)) }
+
+    init {
+        asCard()
+        addView(context.text(title, 16.5f, Palette.TITLE), context.titleParams())
+        tiles.forEachIndexed { index, tile ->
+            tile.setOnClickListener {
+                select(values[index])
+                onSelected(values[index])
+            }
         }
+        context.addTileRows(this, tiles)
+        select(selected)
     }
-    addTileRows(card, tiles)
-    return card
+
+    fun select(value: T) = tiles.forEachIndexed { index, tile -> tile.isSelected = values[index] == value }
 }
 
 fun Context.titleParams() = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {

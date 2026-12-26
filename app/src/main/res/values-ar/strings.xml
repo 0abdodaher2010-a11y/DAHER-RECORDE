@@ -67,4 +67,25 @@
     <string name="change_failed">تعذر تعديل الفيديو</string>
     <string name="share_failed">تعذرت مشاركة هذا الفيديو</string>
     <string name="play_failed">تعذر تشغيل هذا الفيديو</string>
+    <string name="replay_saving">جارٍ الحفظ…</string>
+    <string name="replay_saved">تم حفظ آخر 90 ثانية في فيديوهاتي</string>
+    <string name="replay_saved_shorter">لم تكتمل 90 ثانية بعد، وتم حفظ المدة المتاحة: %1$s</string>
+    <string name="replay_nothing">لا يوجد ما يُحفظ بعد. حاول بعد لحظات.</string>
+    <string name="replay_failed">تعذر حفظ آخر الثواني. التسجيل مستمر.</string>
+    <string name="finished_title">انتهى التسجيل • %1$s</string>
+    <string name="finished_app_title">انتهى التسجيل</string>
+    <string name="finished_question">هل تريد الاحتفاظ بالتسجيل الكامل؟ مقاطع آخر 90 ثانية تبقى في فيديوهاتي في الحالتين.</string>
+    <string name="keep_full">احتفاظ</string>
+    <string name="delete_full">عدم الحفظ</string>
+    <string name="tap_again">اضغط مجددًا للحذف</string>
+    <string name="delete_full_warning">سيُحذف التسجيل الكامل من الهاتف ولا يمكن استرجاعه.</string>
+    <string name="slowed_down">لم يلحق الجهاز بالسرعة المختارة، فاستمر التسجيل بمعدل ثابت %1$d إطارًا. سيتكيف التسجيل القادم تلقائيًا.</string>
+    <string name="device_title">الموصى به لجهازك</string>
+    <string name="device_note">جهاز %1$s • شاشة %2$s هرتز</string>
+    <string name="device_actual">اختيارك يسجل فعليًا: %1$s • %2$s FPS • %3$s Mbps</string>
+    <string name="tier_low">اقتصادي</string>
+    <string name="tier_medium">متوسط</string>
+    <string name="tier_high">قوي</string>
+    <string name="use_recommended">استخدام الإعدادات الموصى بها</string>
+    <string name="light_mode">الوضع الخفيف للأجهزة الضعيفة</string>
 </resources>

@@ -17,6 +17,7 @@ import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
+import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import com.daher.recorder.RecorderState.Phase
@@ -24,6 +25,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -58,6 +60,9 @@ class RecordingTest {
             orientation = VideoOrientation.AUTO
             floatingControls = true
             newestFirst = true
+            lightMode = false
+            undecided = emptySet()
+            learnedPixelRate = 0
         }
     }
 
@@ -70,6 +75,8 @@ class RecordingTest {
             waitUntil(WAIT) { onMain { RecorderState.phase } == Phase.IDLE }
         }
         OverlayControls.autoHideMs = 4_000
+        ScreenRecorder.replaySeconds = 90
+        onMain { DecisionPrompt.dismiss() }
     }
 
     @Test
@@ -90,7 +97,7 @@ class RecordingTest {
         playTone()
         SystemClock.sleep(5_000)
         command(ScreenRecordService.ACTION_PAUSE_RESUME, Phase.PAUSED)
-        SystemClock.sleep(4_000)
+        SystemClock.sleep(8_000)
         command(ScreenRecordService.ACTION_PAUSE_RESUME, Phase.RECORDING)
         SystemClock.sleep(5_000)
         val shownMs = onMain { RecorderState.elapsedMs }
@@ -120,6 +127,8 @@ class RecordingTest {
     }
 
     private fun startRecording() {
+        Settings(context).undecided = emptySet()
+        onMain { DecisionPrompt.dismiss() }
         openApp()
         val start = By.text(texts.getString(R.string.start))
         if (!device.wait(Until.hasObject(start), 5_000)) device.swipe(
@@ -141,6 +150,9 @@ class RecordingTest {
     private val mark get() = By.desc(texts.getString(R.string.show_controls))
     private val stopControl get() = By.desc(texts.getString(R.string.stop_short)).pkg(context.packageName)
 
+    /** The test tool cannot look into floating windows on Android 5. */
+    private val seesOverlays = Build.VERSION.SDK_INT >= 23
+
     private fun showControls() {
         device.wait(Until.findObject(mark), WAIT).click()
         assertTrue("The controls did not open", device.wait(Until.hasObject(stopControl), WAIT))
@@ -149,6 +161,7 @@ class RecordingTest {
     /** The mark hides and shows the controls at the edge, and recording never stops because of it. */
     @Test
     fun edgeMarkHidesAndShowsControls() {
+        assumeTrue(seesOverlays)
         startRecording()
         val bounds = device.findObject(mark).visibleBounds
         Log.i(TAG, "mark=$bounds screen=${device.displayWidth}x${device.displayHeight}")
@@ -180,6 +193,7 @@ class RecordingTest {
 
     @Test
     fun edgeMarkFollowsRotationAndDragging() {
+        assumeTrue(seesOverlays)
         startRecording()
         // Asks the window manager: on Android 6 accessibility loses a window that was moved across the screen.
         fun markBounds(): Rect {
@@ -234,12 +248,155 @@ class RecordingTest {
         assertTrue("$without", without.isEmpty())
     }
 
+    /** Full recording and clips are separate videos, and saving a clip never interrupts the recording. */
+    @Test
+    fun savesTheLastSecondsWhileRecording() {
+        replayTest(seconds = 8, before = 20_000, between = 6_000)
+    }
+
+    @Test
+    fun savesTheLastNinetySeconds() {
+        replayTest(seconds = 90, before = 100_000, between = 5_000)
+    }
+
+    private fun replayTest(seconds: Int, before: Long, between: Long) {
+        ScreenRecorder.replaySeconds = seconds
+        OverlayControls.autoHideMs = 600_000
+        val old = videos().map { it.key }.toSet()
+        startRecording()
+
+        // Too early for the full time: saves what there is.
+        SystemClock.sleep(4_000)
+        pressReplay()
+        val early = clips(old).single()
+        assertTrue("Too long: ${early.durationMs}", early.durationMs < seconds * 1000L + 3_000)
+
+        SystemClock.sleep(before)
+        val pressedAt = onMain { RecorderState.elapsedMs }
+        pressReplay()
+        val first = clips(old).first { it.key != early.key }
+        SystemClock.sleep(between)
+        assertTrue("The recording stopped", onMain { RecorderState.elapsedMs } > pressedAt + between - 1_000)
+        assertTrue(onMain { RecorderState.phase } == Phase.RECORDING)
+        pressReplay()
+        val shown = onMain { RecorderState.elapsedMs }
+        stopRecording()
+
+        val clips = clips(old)
+        assertEquals(3, clips.size)
+        val full = videos().single { it.key !in old && it.key !in clips.map { c -> c.key } }
+        for (clip in clips) {
+            Log.i(TAG, "clip ${clip.fileName} ${clip.durationMs} ms, ${videoFrames(clip)} frames")
+            assertNotNull("No sound", tracks(clip).second)
+        }
+        Log.i(TAG, "full ${full.durationMs} ms, shown $shown, pressed at $pressedAt")
+        for (clip in clips.filter { it.key != early.key }) {
+            assertTrue("Clip is ${clip.durationMs} ms", clip.durationMs in seconds * 1000L - 1_500..seconds * 1000L + 5_000)
+        }
+        assertTrue("The full recording is incomplete", abs(full.durationMs - shown) < 12_000)
+        assertTrue(first.key in clips.map { it.key })
+        assertEquals(setOf(full.key), Settings(context).undecided)
+    }
+
+    private fun clips(old: Set<String>) =
+        videos().filter { it.key !in old && it.fileName.startsWith(OutputStore.REPLAY) }
+
+    private fun pressReplay() {
+        val count = videos().count { it.fileName.startsWith(OutputStore.REPLAY) }
+        val label = By.text(texts.getString(R.string.save_replay))
+        if (seesOverlays) {
+            device.findObject(mark)?.click()
+            val button = device.wait(Until.findObject(label), WAIT)
+            assertNotNull("No button for the last seconds", button)
+            button.click()
+        } else {
+            // The same command as the button in the notification.
+            context.startService(ScreenRecordService.command(context, ScreenRecordService.ACTION_SAVE_REPLAY))
+        }
+        assertTrue("No clip was saved", waitUntil(WAIT) {
+            videos().count { it.fileName.startsWith(OutputStore.REPLAY) } == count + 1
+        })
+        if (seesOverlays) assertTrue("The button did not recover", device.wait(Until.hasObject(label), WAIT))
+    }
+
+    /** At the end the user decides about the full recording. Clips are not touched. */
+    @Test
+    fun userDecidesAboutTheFullRecording() {
+        fun recordAndLeave(): Recording {
+            startRecording()
+            device.pressHome() // As if in a game: the question must come on top.
+            SystemClock.sleep(3_000)
+            stopRecording()
+            return videos().first()
+        }
+        val kept = recordAndLeave()
+        tap(R.string.keep_full)
+        assertTrue(waitUntil(WAIT) { Settings(context).undecided.isEmpty() })
+        assertTrue("A kept video is gone", videos().any { it.key == kept.key })
+
+        val unwanted = recordAndLeave()
+        tap(R.string.delete_full)
+        assertTrue("One tap must not delete", videos().any { it.key == unwanted.key })
+        tap(R.string.tap_again)
+        assertTrue("Not deleted", waitUntil(WAIT) { videos().none { it.key == unwanted.key } })
+        assertTrue("The wrong video was deleted", videos().any { it.key == kept.key })
+
+        // Not answered on top of the game: the app asks when it is opened.
+        val open = recordAndLeave()
+        onMain { DecisionPrompt.dismiss() }
+        openApp()
+        tap(R.string.keep_full)
+        assertTrue(waitUntil(WAIT) { Settings(context).undecided.isEmpty() })
+        assertTrue(videos().any { it.key == open.key })
+    }
+
+    /** All frames lie on the even grid of the frame rate, so the player has nothing to stutter over. */
+    @Test
+    fun framesAreEvenlySpaced() {
+        startRecording()
+        SystemClock.sleep(8_000)
+        stopRecording()
+        val times = withExtractor { extractor ->
+            select(extractor, "video/")
+            generateSequence { extractor.sampleTime.takeIf { it >= 0 }?.also { extractor.advance() } }.toList()
+        }
+        val steps = times.zipWithNext { a, b -> (b - a) / 1e6 }
+        // 30, or the next lower rate if this emulator could not keep up.
+        val onGrid = steps.count { step -> listOf(30, 24).any { abs(step * it - Math.round(step * it)) < 0.02 } }
+        Log.i(TAG, "${times.size} frames, $onGrid of ${steps.size} on the grid")
+        assertTrue("$steps", onGrid >= steps.size - 1)
+    }
+
+    @Test
+    fun recommendsSettingsThatTheDeviceCanRecord() {
+        val profile = DeviceProfile.of(context)
+        val best = profile.recommended
+        val plan = profile.plan(best, VideoOrientation.AUTO)!!
+        Log.i(TAG, "${profile.tier} ${profile.refreshRate} Hz, recommended $best, records $plan, " +
+            profile.encoders.joinToString { "${it.name} hardware=${it.hardware}" })
+        assertEquals("The recommendation is not what gets recorded", best.fps, plan.fps)
+        assertTrue(best.fps <= maxOf(profile.refreshRate + 1, 30))
+        openApp()
+        val found = generateSequence(0) { it + 1 }.take(8).any {
+            if (!device.hasObject(By.text(texts.getString(R.string.device_title)))) {
+                device.swipe(device.displayWidth / 2, device.displayHeight * 3 / 4, device.displayWidth / 2, device.displayHeight / 4, 40)
+                SystemClock.sleep(1_500)
+            }
+            device.hasObject(By.text(texts.getString(R.string.device_title)))
+        }
+        assertTrue("Recommendation is not shown", found)
+    }
+
     private fun videos() = VideoLibrary(context).list(newestFirst = true)
 
     private fun tap(text: String) {
         val found = device.wait(Until.findObject(By.text(text)), WAIT)
         assertNotNull("Not on the screen: $text", found)
-        found.click()
+        try {
+            found.click()
+        } catch (e: StaleObjectException) {
+            device.wait(Until.findObject(By.text(text)), WAIT).click() // The list was just redrawn.
+        }
     }
 
     private fun tap(text: Int) = tap(texts.getString(text))
@@ -340,9 +497,9 @@ class RecordingTest {
         val audioMs = audio!!.getLong(MediaFormat.KEY_DURATION) / 1000
         val peak = audioPeak()
         Log.i(TAG, "shown=$shownMs video=$videoMs audio=$audioMs peak=$peak frames=${videoFrames()} $video")
-        // The four paused seconds must not be in the file.
-        assertTrue("Video $videoMs ms, expected $shownMs", abs(videoMs - shownMs) < 2_500)
-        assertTrue("Audio $audioMs ms, expected $shownMs", abs(audioMs - shownMs) < 2_500)
+        // The eight paused seconds must not be in the file.
+        assertTrue("Video $videoMs ms, expected $shownMs", abs(videoMs - shownMs) < 4_000)
+        assertTrue("Audio $audioMs ms, expected $shownMs", abs(audioMs - shownMs) < 4_000)
         assertTrue("Too few frames", videoFrames() > 10)
         if (AudioMode.gameAudioSupported) assertTrue("Playing audio was not captured: $peak", peak > 1_000)
     }
@@ -357,7 +514,7 @@ class RecordingTest {
         }
     }
 
-    private fun tracks(): Pair<MediaFormat?, MediaFormat?> = withExtractor { extractor ->
+    private fun tracks(video: Recording = videos().first()): Pair<MediaFormat?, MediaFormat?> = withExtractor(video) { extractor ->
         val formats = (0 until extractor.trackCount).map(extractor::getTrackFormat)
         fun find(type: String) = formats.firstOrNull { it.getString(MediaFormat.KEY_MIME)!!.startsWith(type) }
         find("video/") to find("audio/")

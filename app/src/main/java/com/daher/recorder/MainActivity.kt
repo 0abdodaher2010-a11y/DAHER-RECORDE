@@ -1,6 +1,7 @@
 package com.daher.recorder
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -41,6 +42,15 @@ class MainActivity : LocalizedActivity() {
     private lateinit var recordLabel: TextView
     private lateinit var recordButton: LinearLayout
     private lateinit var pauseButton: Tile
+    private lateinit var qualityCard: OptionCard<Int>
+    private lateinit var fpsCard: OptionCard<Int>
+    private lateinit var bitrateCard: OptionCard<Bitrate>
+    private lateinit var lightRow: ToggleRow
+    private lateinit var deviceValue: TextView
+    private lateinit var deviceNote: TextView
+    private lateinit var useRecommended: Tile
+    private var device: DeviceProfile? = null
+    private var question: AlertDialog? = null
     private lateinit var gameRow: ToggleRow
     private lateinit var micRow: ToggleRow
     private lateinit var floatingRow: ToggleRow
@@ -58,7 +68,11 @@ class MainActivity : LocalizedActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val stateListener: () -> Unit = {
         refresh()
-        if (RecorderState.phase == Phase.IDLE) loadVideos()
+        if (RecorderState.phase == Phase.IDLE) {
+            loadVideos()
+            loadDevice() // The last recording may have shown that the encoder is slower than it claims.
+            if (visible) askAboutRecording()
+        }
     }
     private val clock = object : Runnable {
         override fun run() {
@@ -72,6 +86,7 @@ class MainActivity : LocalizedActivity() {
         settings = Settings(this)
         library = VideoLibrary(this)
         setupUi()
+        loadDevice()
     }
 
     override fun onStart() {
@@ -82,8 +97,20 @@ class MainActivity : LocalizedActivity() {
 
     override fun onResume() {
         super.onResume()
+        visible = true
         refresh()
         loadVideos()
+        askAboutRecording()
+    }
+
+    override fun onPause() {
+        visible = false
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        question?.dismiss()
+        super.onDestroy()
     }
 
     override fun onStop() {
@@ -107,30 +134,37 @@ class MainActivity : LocalizedActivity() {
         add(header())
         add(statusCard(), option = false)
         add(videosCard(), option = false)
-        add(optionCard(
-            getString(R.string.quality), VideoSpecs.QUALITIES, settings.quality, ::qualityName
+        qualityCard = OptionCard(
+            this, getString(R.string.quality), VideoSpecs.QUALITIES, settings.quality, ::qualityName
         ) {
             settings.quality = it
+            if (it > Settings.LIGHT_QUALITY) leaveLightMode()
             if (it > screenShortSide()) toast(getString(R.string.limit_quality, screenShortSide()))
             refreshSummary()
-        })
-        add(optionCard(
-            getString(R.string.frame_rate), VideoSpecs.FRAME_RATES, settings.fps, { "$it FPS" }
+        }
+        add(qualityCard)
+        fpsCard = OptionCard(
+            this, getString(R.string.frame_rate), VideoSpecs.FRAME_RATES, settings.fps, { "$it FPS" }
         ) {
             settings.fps = it
+            if (it > Settings.LIGHT_FPS) leaveLightMode()
             if (it > screenRefreshRate()) toast(getString(R.string.limit_fps, screenRefreshRate()))
             refreshSummary()
-        })
-        add(optionCard(
-            getString(R.string.bitrate), Bitrate.values().toList(), settings.bitrate, ::bitrateName
+        }
+        add(fpsCard)
+        bitrateCard = OptionCard(
+            this, getString(R.string.bitrate), Bitrate.values().toList(), settings.bitrate, ::bitrateName
         ) {
             settings.bitrate = it
+            if (it.factor > Bitrate.MEDIUM.factor) leaveLightMode()
             refreshSummary()
-        })
+        }
+        add(bitrateCard)
         add(audioCard())
         add(summaryCard(), option = false)
-        add(optionCard(
-            getString(R.string.orientation), VideoOrientation.values().toList(), settings.orientation,
+        add(deviceCard())
+        add(OptionCard(
+            this, getString(R.string.orientation), VideoOrientation.values().toList(), settings.orientation,
             {
                 getString(
                     when (it) {
@@ -149,6 +183,7 @@ class MainActivity : LocalizedActivity() {
 
         // Android 15 draws apps under the system bars; fitsSystemWindows keeps the content clear of them.
         setContentView(ScrollView(this).apply {
+            id = R.id.main_scroll // Keeps the scroll position when the screen is rebuilt.
             fitsSystemWindows = true
             isFillViewport = true
             addView(page, MATCH_PARENT, WRAP_CONTENT)
@@ -304,8 +339,95 @@ class MainActivity : LocalizedActivity() {
     )
 
     private fun refreshSummary() {
-        summaryValue.text = "${qualityName(settings.quality)} • ${settings.fps} FPS"
-        summaryBitrate.text = getString(R.string.summary_bitrate, bitrateName(settings.bitrate))
+        val choice = settings.choice
+        summaryValue.text = "${qualityName(choice.quality)} • ${choice.fps} FPS"
+        summaryBitrate.text = getString(R.string.summary_bitrate, bitrateName(choice.bitrate))
+        refreshDevice()
+    }
+
+    /** What suits this phone, and what the current choice really records on it. */
+    private fun deviceCard() = card().apply {
+        addView(context.text(getString(R.string.device_title), 16.5f, Palette.TITLE))
+        deviceValue = context.text("…", 20f, Palette.SUMMARY_VALUE)
+        deviceValue.textDirection = View.TEXT_DIRECTION_LTR
+        addView(deviceValue, spaced(11f))
+        deviceNote = context.text("", 13f, Palette.NOTE).apply { setLineSpacing(dp(4f).toFloat(), 1f) }
+        addView(deviceNote, spaced(9f))
+        useRecommended = Tile(context, getString(R.string.use_recommended))
+        useRecommended.setOnClickListener { device?.let { applyChoice(it.recommended) } }
+        addView(useRecommended, spaced(13f, dp(47.5f)))
+        lightRow = ToggleRow(context, getString(R.string.light_mode)) { on ->
+            settings.lightMode = on
+            refreshSummary()
+        }
+        lightRow.checked = settings.lightMode
+        addView(lightRow, spaced(9f))
+    }
+
+    private fun loadDevice() = loader.run({ DeviceProfile.of(this) }) { profile ->
+        device = profile
+        if (!settings.hasVideoChoice) applyChoice(profile.recommended) else refreshDevice()
+    }
+
+    private fun applyChoice(choice: VideoChoice) {
+        settings.quality = choice.quality
+        settings.fps = choice.fps
+        settings.bitrate = choice.bitrate
+        qualityCard.select(choice.quality)
+        fpsCard.select(choice.fps)
+        bitrateCard.select(choice.bitrate)
+        leaveLightMode()
+        refreshSummary()
+    }
+
+    private fun leaveLightMode() {
+        settings.lightMode = false
+        lightRow.checked = false
+    }
+
+    private fun refreshDevice() {
+        val profile = device ?: return
+        val best = profile.recommended
+        deviceValue.text = "${qualityName(best.quality)} • ${best.fps} FPS"
+        val tier = getString(
+            when (profile.tier) {
+                DeviceProfile.Tier.LOW -> R.string.tier_low
+                DeviceProfile.Tier.MEDIUM -> R.string.tier_medium
+                DeviceProfile.Tier.HIGH -> R.string.tier_high
+            }
+        )
+        val choice = settings.choice
+        val plan = profile.plan(choice, settings.orientation)
+        val actual = if (plan == null) "" else getString(
+            R.string.device_actual, "${minOf(plan.width, plan.height)}×${maxOf(plan.width, plan.height)}", "${plan.fps}",
+            (plan.bitRate(choice.bitrate) / 100_000 / 10.0).toString()
+        )
+        deviceNote.text = getString(R.string.device_note, tier, "${profile.refreshRate}") + "\n" + actual
+        useRecommended.isSelected = !settings.lightMode && choice == best
+    }
+
+    /** A finished recording is already saved; the user can keep it or delete it. */
+    private fun askAboutRecording() {
+        if (RecorderState.phase != Phase.IDLE || question?.isShowing == true) return
+        if (settings.undecided.isEmpty()) return
+        DecisionPrompt.dismiss()
+        question = AlertDialog.Builder(this)
+            .setTitle(R.string.finished_app_title)
+            .setMessage(R.string.finished_question)
+            .setPositiveButton(R.string.keep_full) { _, _ -> FullRecording.keep(this) }
+            .setNegativeButton(R.string.delete_full) { _, _ -> confirmDelete() }
+            .setCancelable(false)
+            .show()
+    }
+
+    private fun confirmDelete() {
+        question = AlertDialog.Builder(this)
+            .setTitle(R.string.delete_question)
+            .setMessage(R.string.delete_full_warning)
+            .setPositiveButton(R.string.delete) { _, _ -> FullRecording.delete(this) { if (!isDestroyed) loadVideos() } }
+            .setNegativeButton(R.string.keep_full) { _, _ -> FullRecording.keep(this) }
+            .setCancelable(false)
+            .show()
     }
 
     private fun refresh() {
@@ -450,8 +572,12 @@ class MainActivity : LocalizedActivity() {
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 
-    private companion object {
-        const val REQUEST_PERMISSIONS = 1001
-        const val REQUEST_CAPTURE = 1002
+    companion object {
+        private const val REQUEST_PERMISSIONS = 1001
+        private const val REQUEST_CAPTURE = 1002
+
+        /** True while this screen is in front. */
+        var visible = false
+            private set
     }
 }

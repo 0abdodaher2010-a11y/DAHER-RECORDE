@@ -1,6 +1,7 @@
 package com.daher.recorder
 
 import android.Manifest
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
@@ -22,8 +23,8 @@ import java.util.Locale
 interface VideoOutput {
     fun openMuxer(): MediaMuxer
 
-    /** Makes the video visible in the library and in the phone's gallery. */
-    fun commit()
+    /** Makes the video visible in the library and in the phone's gallery. Returns its key in the library. */
+    fun commit(): String
     fun discard()
 }
 
@@ -31,16 +32,28 @@ interface VideoOutput {
 class OutputStore(private val context: Context) {
 
     /** True if a video could not go to the public Movies folder. */
+    @Volatile
     var usedAppFolder = false
         private set
 
-    fun create(): VideoOutput {
-        val name = "DAHER_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".mp4"
+    /** [prefix] is [FULL] or [REPLAY]. */
+    fun create(prefix: String): VideoOutput {
+        val name = prefix + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".mp4"
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStoreOutput(context, name)
         } else {
             FileOutput(context, File(legacyFolder(), name))
         }
+    }
+
+    /**
+     * Deletes what is left if the phone switched off while recording. Such files have no index, so nothing
+     * can play them. Only call this while no recording is running.
+     */
+    fun removeUnfinished() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return // The system does this itself.
+        legacyFolders(context).flatMap { it.listFiles()?.toList().orEmpty() }
+            .filter { it.name.endsWith(".mp4.part") }.forEach { it.delete() }
     }
 
     private fun legacyFolder(): File {
@@ -50,7 +63,8 @@ class OutputStore(private val context: Context) {
             android.os.Process.myPid(),
             android.os.Process.myUid()
         ) == PackageManager.PERMISSION_GRANTED
-        if (granted && (public.isDirectory || public.mkdirs())) return public
+        // Android 6 sometimes still refuses to write although it has just granted the permission.
+        if (granted && (public.isDirectory || public.mkdirs()) && public.canWrite()) return public
         usedAppFolder = true
         private.mkdirs()
         return private
@@ -60,16 +74,12 @@ class OutputStore(private val context: Context) {
         /** Keeps the unfinished video out of the library until it can be played. */
         private val unfinished = File(file.path + ".part")
 
-        init {
-            // Left over if the phone switched off while recording. They have no index, so nothing can play them.
-            file.parentFile?.listFiles()?.filter { it.name.endsWith(".mp4.part") }?.forEach { it.delete() }
-        }
-
         override fun openMuxer() = MediaMuxer(unfinished.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-        override fun commit() {
+        override fun commit(): String {
             if (!unfinished.renameTo(file)) throw IOException("Cannot finish $file")
             MediaScannerConnection.scanFile(context, arrayOf(file.path), arrayOf(MIME), null)
+            return file.path
         }
 
         override fun discard() {
@@ -98,10 +108,11 @@ class OutputStore(private val context: Context) {
         override fun openMuxer() =
             MediaMuxer(descriptor.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-        override fun commit() {
+        override fun commit(): String {
             descriptor.close()
             val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
             resolver.update(uri, values, null, null)
+            return VideoLibrary.uriOf(ContentUris.parseId(uri)).toString()
         }
 
         override fun discard() {
@@ -111,6 +122,8 @@ class OutputStore(private val context: Context) {
     }
 
     companion object {
+        const val FULL = "DAHER_"
+        const val REPLAY = "REPLAY_"
         const val FOLDER = "DAHER RECORDER"
         const val MIME = "video/mp4"
 

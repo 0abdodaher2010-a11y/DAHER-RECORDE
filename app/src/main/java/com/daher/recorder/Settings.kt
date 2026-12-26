@@ -34,6 +34,39 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("arabic", true)
         set(value) = prefs.edit().putBoolean("arabic", value).apply()
 
+    /** False until the user or the device check has picked a quality. */
+    val hasVideoChoice get() = prefs.contains("quality") || prefs.contains("fps")
+
+    /** For weak phones, or to save battery and storage. The picked settings return when it is off. */
+    var lightMode: Boolean
+        get() = prefs.getBoolean("light", false)
+        set(value) = prefs.edit().putBoolean("light", value).apply()
+
+    /** What will be recorded, with the light mode taken into account. */
+    val choice: VideoChoice
+        get() = if (lightMode) {
+            VideoChoice(minOf(quality, LIGHT_QUALITY), minOf(fps, LIGHT_FPS), minOf(bitrate, Bitrate.MEDIUM, compareBy { it.factor }))
+        } else {
+            VideoChoice(quality, fps, bitrate)
+        }
+
+    /** Keys of finished recordings that the user has not yet decided to keep or delete. */
+    var undecided: Set<String>
+        get() = prefs.getStringSet("undecided", null)?.toSet().orEmpty()
+        set(value) = prefs.edit().putStringSet("undecided", value).apply()
+
+    /**
+     * Pixels per second that the encoder managed when it was too slow once, or 0. It is forgotten after a
+     * week, because the reason may have been a hot phone.
+     */
+    var learnedPixelRate: Long
+        get() {
+            val age = System.currentTimeMillis() - prefs.getLong("learned_at", 0)
+            return if (age in 0..WEEK_MS) prefs.getLong("learned_rate", 0) else 0
+        }
+        set(value) = prefs.edit().putLong("learned_rate", value)
+            .putLong("learned_at", System.currentTimeMillis()).apply()
+
     /** Length of the short side of the video, e.g. 1080. */
     var quality: Int
         get() = prefs.getInt("quality", 1080)
@@ -73,6 +106,10 @@ class Settings(context: Context) {
         set(value) = prefs.edit().putBoolean("newest_first", value).apply()
 
     companion object {
+        const val LIGHT_QUALITY = 720
+        const val LIGHT_FPS = 30
+        private const val WEEK_MS = 7L * 24 * 60 * 60 * 1000
+
         /** Returns [base] with the language chosen inside the app applied to its resources. */
         fun localized(base: Context): Context {
             val config = Configuration(base.resources.configuration)

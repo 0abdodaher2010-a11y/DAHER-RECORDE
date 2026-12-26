@@ -82,7 +82,7 @@ class VideoLibrary(private val context: Context) {
             arrayOf("${Environment.DIRECTORY_MOVIES}/${OutputStore.FOLDER}/"), null
         )?.use { cursor ->
             while (cursor.moveToNext()) {
-                val uri = ContentUris.withAppendedId(COLLECTION, cursor.getLong(0))
+                val uri = uriOf(cursor.getLong(0))
                 val name = cursor.getString(1) ?: continue
                 val duration = cursor.getLong(3).takeIf { it > 0 }
                     ?: readDuration(uri.toString()) { it.setDataSource(context, uri) }
@@ -193,6 +193,8 @@ class VideoLibrary(private val context: Context) {
         return RenameResult.DONE
     }
 
+    fun find(keys: Set<String>): List<Recording> = list(newestFirst = true).filter { it.key in keys }
+
     fun delete(recording: Recording): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             return resolver.delete(recording.uri!!, null, null) > 0
@@ -236,10 +238,12 @@ class VideoLibrary(private val context: Context) {
     fun seesAllVideos() = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
         context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
-    private companion object {
-        const val TAG = "VideoLibrary"
-        const val THUMBNAIL_PX = 384
-        val COLLECTION: Uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        val durations = HashMap<String, Long>()
+    companion object {
+        fun uriOf(id: Long): Uri = ContentUris.withAppendedId(COLLECTION, id)
+
+        private const val TAG = "VideoLibrary"
+        private const val THUMBNAIL_PX = 384
+        private val COLLECTION: Uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        private val durations = HashMap<String, Long>()
     }
 }

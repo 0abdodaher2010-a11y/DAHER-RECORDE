@@ -5,6 +5,7 @@ import android.annotation.TargetApi
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
@@ -15,6 +16,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -35,7 +37,8 @@ import kotlin.math.abs
 class OverlayControls(
     private val context: Context,
     onPauseResume: () -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    onSaveReplay: () -> Unit
 ) {
     private val localized = Settings.localized(context)
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -62,14 +65,40 @@ class OverlayControls(
     private val stopButton = button(R.drawable.ic_stop, R.string.stop_short, onStop)
     private val hideButton = button(R.drawable.ic_hide, R.string.hide_controls) { collapse() }
 
-    private val bar = LinearLayout(context).apply {
+    private val buttons = LinearLayout(context).apply {
         layoutDirection = View.LAYOUT_DIRECTION_LTR
         gravity = Gravity.CENTER_VERTICAL
-        background = context.rounded(Palette.CARD, Palette.SELECTED_BORDER, 22f)
         addView(timer)
         addView(pauseButton)
         addView(stopButton)
         addView(hideButton)
+    }
+
+    private val replayButton = TextView(context).apply {
+        text = localized.getString(R.string.save_replay)
+        textSize = 11f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
+        maxLines = 1
+        background = context.rounded(Palette.RED, Palette.RED, 11f)
+        visibility = View.GONE
+        setPadding(context.dp(10f), 0, context.dp(10f), 0)
+        setOnClickListener {
+            onSaveReplay()
+            scheduleHide()
+        }
+    }
+    private val resetReplayText = Runnable { replayButton.text = localized.getString(R.string.save_replay) }
+
+    private val bar = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_LTR
+        background = context.rounded(Palette.CARD, Palette.SELECTED_BORDER, 22f)
+        addView(buttons, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        addView(replayButton, LinearLayout.LayoutParams(MATCH_PARENT, context.dp(38f)).apply {
+            setMargins(context.dp(9f), 0, context.dp(9f), context.dp(9f))
+        })
     }
 
     /** The visible mark is 4 dp wide; the transparent rest makes it possible to hit with a finger. */
@@ -145,6 +174,18 @@ class OverlayControls(
         listOf(pauseButton, stopButton, hideButton).forEach { it.isEnabled = controlsEnabled }
     }
 
+    /** Without enough free storage there is nothing to save from, so the button is hidden. */
+    fun setReplayAvailable(available: Boolean) {
+        replayButton.visibility = if (available) View.VISIBLE else View.GONE
+    }
+
+    /** Shows the progress of saving on the button for a moment. */
+    fun showReplayState(text: String, final: Boolean) {
+        handler.removeCallbacks(resetReplayText)
+        replayButton.text = text
+        if (final) handler.postDelayed(resetReplayText, 2_500)
+    }
+
     /** Slides the controls off the screen and leaves only the mark. The countdown always stays visible. */
     fun collapse() {
         handler.removeCallbacks(autoHide)
@@ -180,6 +221,7 @@ class OverlayControls(
 
     fun hide() {
         handler.removeCallbacks(autoHide)
+        handler.removeCallbacks(resetReplayText)
         bar.animate().cancel()
         if (shown) windowManager.removeViewImmediate(root)
         shown = false
@@ -201,8 +243,8 @@ class OverlayControls(
         (markShape.layoutParams as FrameLayout.LayoutParams).gravity = Gravity.CENTER_VERTICAL or side
         markShape.requestLayout()
         // The arrow is on the outer side and points off the screen.
-        bar.removeView(hideButton)
-        bar.addView(hideButton, if (onRight) bar.childCount else 0)
+        buttons.removeView(hideButton)
+        buttons.addView(hideButton, if (onRight) buttons.childCount else 0)
         hideButton.rotation = if (onRight) 0f else 180f
     }
 

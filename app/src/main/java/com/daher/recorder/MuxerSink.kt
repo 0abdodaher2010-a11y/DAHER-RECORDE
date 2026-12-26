@@ -2,181 +2,180 @@ package com.daher.recorder
 
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.media.MediaMuxer
-import android.os.Build
+import android.os.Process
 import android.util.Log
 import java.nio.ByteBuffer
 
 /**
- * Receives encoded samples from the video and audio threads and writes them to MP4.
+ * Receives encoded samples from the video and audio threads. Its own thread writes them to MP4 and to the
+ * [replay] buffer, so the encoders never wait for the storage or for each other.
  * A new file is started before the 4 GB limit of the platform muxer is reached.
  */
 class MuxerSink(
     private val store: OutputStore,
     private val timeline: Timeline,
     private var expectAudio: Boolean,
+    private val replay: ReplayBuffer?,
+    queueBytes: Int,
+    private val onError: (Exception) -> Unit,
     private val maxFileBytes: Long = MAX_FILE_BYTES
 ) {
-    private class Sample(val video: Boolean, val data: ByteBuffer, val ptsUs: Long, val flags: Int)
-
-    private var videoFormat: MediaFormat? = null
-    private var audioFormat: MediaFormat? = null
-    private val pending = ArrayList<Sample>()
-
-    private var output: VideoOutput? = null
-    private var muxer: MediaMuxer? = null
-    private var videoTrack = -1
-    private var audioTrack = -1
-    private var fileStartUs = 0L
-    private var fileBytes = 0L
-
+    // Used by the encoder threads, under the lock of this object.
     private var needKeyFrame = true
     private var lastVideoUs = -1L
     private var lastAudioUs = -1L
-    private var finished = false
-    private val info = MediaCodec.BufferInfo()
+    private var closed = false
+    private var droppedSamples = 0
 
-    var savedFiles = 0
+    // Used only by the writer thread.
+    private val pending = ArrayList<Sample>()
+    private var file: Mp4File? = null
+    private var failed = false
+    private var finished = false
+    private var audioRunning = true
+
+    @Volatile
+    var videoFormat: MediaFormat? = null
         private set
 
-    @Synchronized
-    fun setVideoFormat(format: MediaFormat) {
+    @Volatile
+    var audioFormat: MediaFormat? = null
+        private set
+
+    /** Library keys of the finished files. Read it after [finish]. */
+    val savedFiles = ArrayList<String>()
+
+    private val queue = SampleQueue(queueBytes)
+    private val writer = Thread(::writeAll, "file-writer").apply { start() }
+
+    fun setVideoFormat(format: MediaFormat) = queue.post {
         videoFormat = format
         startIfReady()
     }
 
-    @Synchronized
-    fun setAudioFormat(format: MediaFormat) {
-        if (muxer == null) audioFormat = format
+    fun setAudioFormat(format: MediaFormat) = queue.post {
+        if (file == null && expectAudio) audioFormat = format
         startIfReady()
     }
 
     /** Audio stopped working. If the file has no audio track yet, continue with video only. */
-    @Synchronized
-    fun audioEnded() {
+    fun audioEnded() = queue.post {
+        audioRunning = false
         if (audioFormat == null) expectAudio = false
         startIfReady()
     }
 
-    @Synchronized
-    fun write(video: Boolean, buffer: ByteBuffer, source: MediaCodec.BufferInfo) {
-        if (finished) return
+    /** Called by the encoder threads. Returns false if a key frame is needed to continue the video. */
+    fun write(video: Boolean, buffer: ByteBuffer, source: MediaCodec.BufferInfo): Boolean = synchronized(this) {
+        if (closed) return true
         val isKey = source.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
         var ptsUs = timeline.map(source.presentationTimeUs)
         if (video) {
             // After a dropped frame the following ones cannot be decoded until the next key frame.
             if (ptsUs < 0) needKeyFrame = true
-            if (ptsUs < 0 || (needKeyFrame && !isKey)) return
-            needKeyFrame = false
+            if (ptsUs < 0 || (needKeyFrame && !isKey)) return ptsUs < 0
             ptsUs = maxOf(ptsUs, lastVideoUs + 1)
-            lastVideoUs = ptsUs
         } else {
-            if (ptsUs < 0) return
+            if (ptsUs < 0) return true
             ptsUs = maxOf(ptsUs, lastAudioUs + 1)
-            lastAudioUs = ptsUs
         }
         buffer.position(source.offset)
         buffer.limit(source.offset + source.size)
+        if (!queue.put(video, buffer, ptsUs, isKey, MAX_WAIT_MS)) {
+            if (droppedSamples++ == 0) Log.w(TAG, "The storage is too slow, dropping samples")
+            if (video) needKeyFrame = true
+            return !video
+        }
+        if (video) {
+            needKeyFrame = false
+            lastVideoUs = ptsUs
+        } else {
+            lastAudioUs = ptsUs
+        }
+        true
+    }
 
-        if (muxer == null) {
-            val copy = ByteBuffer.allocateDirect(source.size)
-            copy.put(buffer)
+    private fun writeAll() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+        while (!finished) {
+            val sample = queue.take()
+            try {
+                if (sample.action != null) sample.action.invoke() else if (!failed) accept(sample)
+            } catch (e: Exception) {
+                failed = true // Keep emptying the queue so that nobody waits for it.
+                onError(e)
+            } finally {
+                queue.done(sample)
+            }
+        }
+    }
+
+    private fun accept(sample: Sample) {
+        if (file == null) {
+            val copy = ByteBuffer.allocateDirect(sample.data.remaining())
+            copy.put(sample.data)
             copy.flip()
-            pending.add(Sample(video, copy, ptsUs, source.flags))
-            if (expectAudio && audioFormat == null && lastVideoUs - pending.first().ptsUs > AUDIO_WAIT_US) {
+            pending.add(Sample(sample.video, copy, sample.ptsUs, sample.key))
+            if (expectAudio && audioFormat == null && sample.ptsUs - pending.first().ptsUs > AUDIO_WAIT_US) {
                 Log.w(TAG, "No audio format yet, continuing with video only")
                 expectAudio = false
             }
             startIfReady()
             return
         }
-        if (video && isKey && fileBytes > maxFileBytes) {
-            closeFile(ptsUs)
-            openFile(ptsUs)
+        if (sample.video && sample.key && file!!.bytes > maxFileBytes) {
+            closeFile(sample.ptsUs)
+            openFile(sample.ptsUs)
         }
-        writeSample(video, buffer, ptsUs, source.flags)
+        writeSample(sample)
     }
 
     private fun startIfReady() {
-        if (muxer != null || finished || videoFormat == null || (expectAudio && audioFormat == null)) return
+        if (file != null || failed || videoFormat == null || (expectAudio && audioFormat == null)) return
         val first = pending.firstOrNull { it.video } ?: return
         openFile(first.ptsUs)
-        pending.forEach { writeSample(it.video, it.data, it.ptsUs, it.flags) }
+        pending.forEach(::writeSample)
         pending.clear()
     }
 
     private fun openFile(startUs: Long) {
-        val newOutput = store.create()
-        output = newOutput
-        val newMuxer = newOutput.openMuxer()
-        muxer = newMuxer
-        videoTrack = newMuxer.addTrack(videoFormat!!)
-        audioTrack = audioFormat?.takeIf { expectAudio }?.let { newMuxer.addTrack(it) } ?: -1
-        newMuxer.start()
-        fileStartUs = startUs
-        fileBytes = 0
+        // A track without any samples makes the whole file unusable.
+        val audio = audioFormat?.takeIf { audioRunning || pending.any { sample -> !sample.video } }
+        file = Mp4File.open(store.create(OutputStore.FULL), videoFormat!!, audio, startUs)
     }
 
-    private fun writeSample(video: Boolean, data: ByteBuffer, ptsUs: Long, flags: Int) {
-        val track = if (video) videoTrack else audioTrack
-        val position = ptsUs - fileStartUs
-        if (track < 0 || position < 0) return
-        info.set(data.position(), data.remaining(), position, flags and MediaCodec.BUFFER_FLAG_KEY_FRAME)
-        fileBytes += info.size
-        muxer!!.writeSampleData(track, data, info)
+    private fun writeSample(sample: Sample) {
+        // Each reader moves the position of its own view of the data.
+        file!!.write(sample.video, sample.data.duplicate(), sample.ptsUs, sample.key)
+        replay?.add(sample.video, sample.data.duplicate(), sample.ptsUs, sample.key)
     }
 
     private fun closeFile(endUs: Long) {
-        val oldMuxer = muxer
-        val oldOutput = output ?: return
-        muxer = null
-        output = null
-        var complete = false
-        if (oldMuxer != null) {
-            try {
-                // An empty last sample gives the final frame its real duration on a still screen.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && fileBytes > 0 && endUs > lastVideoUs) {
-                    info.set(0, 0, endUs - fileStartUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    oldMuxer.writeSampleData(videoTrack, ByteBuffer.allocateDirect(0), info)
-                }
-            } catch (e: RuntimeException) {
-                Log.w(TAG, "Could not set the last frame duration", e)
-            }
-            try {
-                oldMuxer.stop()
-                complete = fileBytes > 0
-            } catch (e: RuntimeException) {
-                Log.e(TAG, "Muxer could not finish the file", e)
-            }
-            try {
-                oldMuxer.release()
-            } catch (e: RuntimeException) {
-                Log.w(TAG, "Muxer release failed", e)
-            }
-        }
-        if (complete) {
-            oldOutput.commit()
-            savedFiles++
-        } else {
-            oldOutput.discard()
-        }
+        file?.close(endUs)?.let(savedFiles::add)
+        file = null
     }
 
-    /** Closes the current file. [endUs] is the capture time at which recording stopped. */
-    @Synchronized
+    /** Writes everything that is still waiting and closes the file. [endUs] is the time of stopping. */
     fun finish(endUs: Long) {
-        if (finished) return
-        // Audio never produced a format: still save the video that was captured.
-        if (muxer == null && audioFormat == null) expectAudio = false
-        startIfReady()
-        finished = true
-        closeFile(timeline.map(endUs))
-        pending.clear()
+        synchronized(this) {
+            if (closed) return
+            closed = true
+        }
+        queue.post {
+            // Audio never produced a format: still save the video that was captured.
+            if (audioFormat == null) expectAudio = false
+            startIfReady()
+            closeFile(timeline.positionAt(endUs))
+        }
+        queue.post { finished = true }
+        writer.join(60_000)
+        if (droppedSamples > 0) Log.w(TAG, "$droppedSamples samples were dropped")
     }
 
     private companion object {
         const val TAG = "MuxerSink"
         const val MAX_FILE_BYTES = 3_500_000_000L
         const val AUDIO_WAIT_US = 5_000_000L
+        const val MAX_WAIT_MS = 1_000L
     }
 }

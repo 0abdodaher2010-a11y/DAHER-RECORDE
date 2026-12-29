@@ -61,6 +61,7 @@ class MainActivity : LocalizedActivity() {
     private lateinit var allVideosTile: Tile
     private lateinit var library: VideoLibrary
     private val loader = Background(this)
+    private var fromMark = false
 
     /** Everything that must not change during a recording. */
     private val optionViews = ArrayList<View>()
@@ -81,21 +82,6 @@ class MainActivity : LocalizedActivity() {
         }
     }
 
-    private var fromMark = false
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        handleMark(intent)
-    }
-
-    private fun handleMark(intent: Intent?) {
-        if (intent?.getBooleanExtra(IdleMark.EXTRA_RECORD, false) != true) return
-        intent.removeExtra(IdleMark.EXTRA_RECORD)
-        if (RecorderState.phase != Phase.IDLE) return
-        fromMark = true
-        onRecordClicked()
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
@@ -103,6 +89,20 @@ class MainActivity : LocalizedActivity() {
         setupUi()
         loadDevice()
         if (savedInstanceState == null) handleMark(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleMark(intent)
+    }
+
+    /** Starts a recording when the screen was opened from the mark. */
+    private fun handleMark(intent: Intent?) {
+        if (intent?.getBooleanExtra(IdleMark.EXTRA_RECORD, false) != true) return
+        intent.removeExtra(IdleMark.EXTRA_RECORD)
+        if (RecorderState.phase != Phase.IDLE) return
+        fromMark = true
+        onRecordClicked()
     }
 
     override fun onStart() {
@@ -485,4 +485,4 @@ class MainActivity : LocalizedActivity() {
 
     private fun setEnabledDeep(view: View, enabled: Boolean) {
         view.isEnabled = enabled
-        if (view is ViewGroup) for (i in 0 until view.childCount) setEnabledDeep(view.getChildAt(i
+        if (view is ViewGro

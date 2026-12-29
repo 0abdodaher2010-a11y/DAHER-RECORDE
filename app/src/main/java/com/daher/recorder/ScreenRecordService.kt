@@ -73,6 +73,7 @@ class ScreenRecordService : Service() {
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         audioMode = if (audioAllowed) settings.audio else AudioMode.NONE
         RecorderState.moveTo(Phase.STARTING)
+        IdleMark.hide()
         try {
             // Android 10+ requires the foreground service to be running before the projection is used.
             enterForeground()
@@ -280,6 +281,7 @@ class ScreenRecordService : Service() {
         RecorderState.moveTo(Phase.IDLE)
         @Suppress("DEPRECATION")
         stopForeground(true)
+        IdleMark.show(this)
         stopSelf()
     }
 

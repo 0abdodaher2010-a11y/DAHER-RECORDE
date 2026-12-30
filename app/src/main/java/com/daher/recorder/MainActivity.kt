@@ -191,7 +191,7 @@ class MainActivity : LocalizedActivity() {
                 )
             }
         ) { settings.orientation = it })
-        add(controlsCard())
+        add(controlsCard()); add(adBanner(this), option = false)
         page.addView(text(getString(R.string.app_name), 11.5f, Palette.FOOTER).apply {
             textAlignment = View.TEXT_ALIGNMENT_CENTER
             setPadding(0, dp(12f), 0, 0)

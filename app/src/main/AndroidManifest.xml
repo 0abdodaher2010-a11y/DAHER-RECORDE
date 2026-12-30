@@ -48,6 +48,13 @@
             android:exported="false"
             android:theme="@style/PlayerTheme" />
 
+        <activity
+            android:name=".RecordAskActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".ScreenRecordService"
             android:exported="false"

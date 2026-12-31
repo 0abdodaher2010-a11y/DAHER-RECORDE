@@ -485,4 +485,120 @@ class MainActivity : LocalizedActivity() {
 
     private fun setEnabledDeep(view: View, enabled: Boolean) {
         view.isEnabled = enabled 
-        if (view is ViewGr
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                setEnabledDeep(view.getChildAt(i), enabled)
+            }
+        }
+    }
+
+    private fun onFloatingToggled(enabled: Boolean) {
+        if (!enabled) IdleMark.hide()
+        settings.floatingControls = enabled
+        if (enabled && !OverlayControls.allowed(this) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            toast(R.string.floating_hint)
+            try {
+                startActivity(Intent(ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            } catch (e: ActivityNotFoundException) {
+                floatingRow.checked = false
+            }
+        }
+    }
+
+    private fun onRecordClicked() {
+        if (RecorderState.phase != Phase.IDLE) {
+            startService(ScreenRecordService.command(this, ScreenRecordService.ACTION_STOP))
+            return
+        }
+        val missing = wantedPermissions().filterNot(::isGranted)
+        if (missing.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            requestPermissions(missing.toTypedArray(), REQUEST_PERMISSIONS)
+        } else {
+            askForScreenCapture()
+        }
+    }
+
+    private fun wantedPermissions() = buildList {
+        if (settings.audio != AudioMode.NONE) add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }
+
+    private fun isGranted(permission: String) = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+        checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_PERMISSIONS || grantResults.isEmpty()) return
+        if (settings.audio != AudioMode.NONE && !isGranted(Manifest.permission.RECORD_AUDIO)) {
+            toast(R.string.mic_denied)
+        }
+        askForScreenCapture()
+    }
+
+    private fun askForScreenCapture() {
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                manager!!.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                manager!!.createScreenCaptureIntent()
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_CAPTURE)
+        } catch (e: RuntimeException) {
+            toast(R.string.error_start)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_CAPTURE) return
+        if (resultCode == RESULT_OK && data != null) {
+            toast(R.string.state_starting)
+            ScreenRecordService.start(this, data)
+        } else {
+            toast(R.string.consent_denied)
+        }
+        if (fromMark) {
+            fromMark = false
+            window.decorView.postDelayed({ moveTaskToBack(true) }, 500)
+        }
+    }
+
+    private fun defaultDisplay(): Display =
+        (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY)
+
+    @Suppress("DEPRECATION")
+    private fun screenShortSide(): Int {
+        val metrics = DisplayMetrics()
+        defaultDisplay().getRealMetrics(metrics)
+        return minOf(metrics.widthPixels, metrics.heightPixels)
+    }
+
+    private fun screenRefreshRate(): Int {
+        val display = defaultDisplay()
+        val rate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            display.supportedModes.maxOfOrNull { it.refreshRate } ?: display.refreshRate
+        } else {
+            display.refreshRate
+        }
+        return rate.roundToInt()
+    }
+
+    private fun toast(text: Int) = toast(getString(text))
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+
+    companion object {
+        private const val REQUEST_PERMISSIONS = 1001
+        private const val REQUEST_CAPTURE = 1002
+
+        var visible = false
+            private set
+    }
+}

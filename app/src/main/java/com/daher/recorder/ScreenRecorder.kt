@@ -1,9 +1,13 @@
 package com.daher.recorder
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
+import android.os.BatteryManager
 import android.os.Process
 import android.util.Log
 import java.nio.ByteBuffer
@@ -51,6 +55,18 @@ class ScreenRecorder(
 
     val canSaveReplay get() = replay != null
 
+    /** Lowers the frame rate when the battery is low and the phone is not charging. */
+    private val battery = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+            val charging = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+            if (!charging && level >= 0 && scale > 0 && level * 100 / scale <= LOW_BATTERY_PERCENT) {
+                renderer?.limitForBattery()
+            }
+        }
+    }
+
     fun start(audioMode: AudioMode) {
         store.removeUnfinished()
         val encoder = VideoEncoder.open(DeviceProfile.of(context), settings.choice, settings.orientation)
@@ -74,6 +90,7 @@ class ScreenRecorder(
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             gpu.input, null, null
         ) ?: throw IllegalStateException("The system did not create a virtual display")
+        context.registerReceiver(battery, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     }
 
     /** Uses at most half of the storage that is really free. Without enough of it, only this feature is off. */
@@ -170,6 +187,8 @@ class ScreenRecorder(
 
     /** Stops everything and finishes the files. Also safe after a failed [start]. */
     fun stop(): Result {
+        // Fails harmlessly if start() did not get as far as registering it.
+        runCatching { context.unregisterReceiver(battery) }
         val endUs = nowUs()
         if (::timeline.isInitialized) timeline.end(endUs)
         display?.release()
@@ -191,6 +210,8 @@ class ScreenRecorder(
 
     /** Remembers what the encoder really managed, so that the next recording is even from the start. */
     private fun learnSpeed(): Int? {
+        // A rate lowered for the battery says nothing about what the encoder can do.
+        if (renderer?.batteryLimited == true) return null
         val spec = video?.spec ?: return null
         val fps = renderer?.fps ?: return null
         if (fps >= spec.fps) return null
@@ -207,6 +228,7 @@ class ScreenRecorder(
         private const val KEEP_FREE_BYTES = 300_000_000L
         private const val MIN_REPLAY_BYTES = 4_000_000L
         private const val MIN_LEARNED_RATE = 1280L * 720 * 30
+        private const val LOW_BATTERY_PERCENT = 20
 
         /** The lowest priority that Android still gives the normal share of the processor. */
         private const val SAVER_PRIORITY = Process.THREAD_PRIORITY_BACKGROUND - 1

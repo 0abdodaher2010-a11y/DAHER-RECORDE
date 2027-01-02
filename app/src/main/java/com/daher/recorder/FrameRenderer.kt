@@ -30,6 +30,20 @@ class FrameRenderer(private val target: Surface, private val spec: VideoSpec, pr
     /** Frames per second now; lower than asked for if the encoder could not keep up. */
     val fps get() = pacer.fps
 
+    /** True if the frame rate was lowered because of the battery. */
+    @Volatile
+    var batteryLimited = false
+        private set
+
+    fun limitForBattery() {
+        handler.post {
+            if (pacer.fps > BATTERY_FPS) {
+                batteryLimited = true
+                pacer.slowTo(BATTERY_FPS)
+            }
+        }
+    }
+
     private val pacer = FramePacer(spec.fps)
     private val load = LoadMonitor()
     private val thread = HandlerThread("frame-renderer", Process.THREAD_PRIORITY_URGENT_DISPLAY)
@@ -219,6 +233,7 @@ class FrameRenderer(private val target: Surface, private val spec: VideoSpec, pr
 
     private companion object {
         const val TAG = "FrameRenderer"
+        const val BATTERY_FPS = 30
         const val EGL_RECORDABLE_ANDROID = 0x3142
         const val REPEAT_AFTER_MS = 100L
         const val MAX_FRAME_AGE_NS = 500_000_000L
